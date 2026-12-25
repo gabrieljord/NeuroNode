@@ -1,0 +1,28 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node runtime data & persistent cryptographic identity keys
+/data/
+*.key
+*.key.tmp
+
+# Atomic temp files from FileTensorStore
+*.bin.tmp
+
+# Local environment & logs
+.env
+.env.*
+!.env.example
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+

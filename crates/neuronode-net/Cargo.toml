@@ -1,0 +1,25 @@
+[package]
+name = "neuronode-net"
+version = "0.1.0"
+edition = "2024"
+description = "P2P networking daemon for NeuroNode decentralized DiLoCo training"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+blake3 = "1.8.9"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+governor = "0.10.4"
+libp2p = { version = "0.57.1", features = ["tokio", "quic", "noise", "yamux", "tcp", "dns", "gossipsub", "kad", "identify", "autonat", "relay", "dcutr", "request-response", "macros", "ed25519"] }
+prost = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

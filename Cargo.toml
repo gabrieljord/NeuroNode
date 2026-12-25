@@ -1,0 +1,4 @@
+[workspace]
+resolver = "3"
+members = ["crates/neuronode-net"]
+default-members = ["crates/neuronode-net"]
