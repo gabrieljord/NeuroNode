@@ -182,6 +182,9 @@ pub struct TensorAnnounce {
     pub chunk_size: u32,
     #[prost(uint32, tag = "8")]
     pub chunk_count: u32,
+    /// Optional reachable multiaddresses (including `/p2p-circuit` relays) for the origin peer.
+    #[prost(string, repeated, tag = "9")]
+    pub origin_multiaddrs: Vec<String>,
 }
 
 /// Reason classification for a reputation slashing report.
@@ -422,6 +425,7 @@ mod tests {
                 total_size: 1024,
                 chunk_size: 300,
                 chunk_count: 4,
+                origin_multiaddrs: vec!["/ip4/127.0.0.1/udp/4001/quic-v1".into()],
             }),
             ControlPayload::SlashingReport(SlashingReport {
                 offender_peer_id: offender.to_string(),

@@ -1,0 +1,51 @@
+name: Cross-Platform Build & Chaos Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-test-and-chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --locked
+
+  python-worker-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: PYTHONPATH=python/neuronode_worker python3 -m unittest discover -s python/neuronode_worker/tests
+
+  linux-musl-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: goto-bus-anova/setup-zig@v2
+      - run: cargo install cargo-zigbuild
+      - run: bash packaging/build-linux.sh dist/linux
+
+  macos-universal:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - run: bash packaging/build-macos-universal.sh dist/macos
+
+  worker-oci-multiarch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - run: bash packaging/build-worker-oci.sh ghcr.io/neuronode/worker:ci

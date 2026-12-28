@@ -23,8 +23,8 @@ pub const TENSOR_PROTOCOL_NAME: &str = "/neuronode/tensor/1.0.0";
 pub const TENSOR_SCHEMA_VERSION: u32 = 1;
 /// Wire slice size used when applying async token-bucket bandwidth throttling.
 const IO_THROTTLE_SLICE_BYTES: usize = 16 * 1024;
-/// Default maximum single wire frame size (16 MiB).
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum single wire frame size (18 MiB to carry 16 MiB chunks + protobuf framing).
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 18 * 1024 * 1024;
 
 /// Protocol type alias for `libp2p::request_response`.
 pub type TensorProtocol = StreamProtocol;
@@ -174,12 +174,16 @@ impl TensorManifest {
     }
 }
 
-/// Single content-verified slice of a tensor payload.
+/// Single content-verified slice of a tensor payload with byte offset and sequence number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorChunk {
     pub schema_version: u32,
     pub tensor_id: TensorId,
     pub chunk_index: u32,
+    /// Monotonic chunk sequence number matching `chunk_index` (supports resumable tracking).
+    pub sequence: u64,
+    /// Starting byte offset inside the full tensor payload.
+    pub offset: u64,
     pub data: Vec<u8>,
     pub chunk_hash: [u8; 32],
 }
@@ -225,6 +229,7 @@ pub fn chunk_tensor(
     let mut chunk_hashes = Vec::new();
     let mut chunks = Vec::new();
 
+    let mut byte_offset = 0u64;
     for (idx, slice) in data.chunks(chunk_size).enumerate() {
         let hash = *blake3::hash(slice).as_bytes();
         chunk_hashes.push(hash);
@@ -232,9 +237,12 @@ pub fn chunk_tensor(
             schema_version: TENSOR_SCHEMA_VERSION,
             tensor_id,
             chunk_index: idx as u32,
+            sequence: idx as u64,
+            offset: byte_offset,
             data: slice.to_vec(),
             chunk_hash: hash,
         });
+        byte_offset += slice.len() as u64;
     }
 
     let manifest = TensorManifest {
@@ -251,6 +259,111 @@ pub fn chunk_tensor(
     };
 
     Ok((manifest, chunks))
+}
+
+/// Resumable offset checkpoint persisted across dropped QUIC/TCP streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCheckpoint {
+    pub tensor_id: TensorId,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub chunk_count: u32,
+    /// Chunks already verified against their BLAKE3 manifest hash.
+    pub verified_chunks: Vec<bool>,
+    /// Contiguous verified byte offset from byte 0.
+    pub verified_offset: u64,
+}
+
+impl TransferCheckpoint {
+    pub fn new(manifest: &TensorManifest) -> Self {
+        Self {
+            tensor_id: manifest.tensor_id,
+            total_size: manifest.total_size,
+            chunk_size: manifest.chunk_size,
+            chunk_count: manifest.chunk_count,
+            verified_chunks: vec![false; manifest.chunk_count as usize],
+            verified_offset: 0,
+        }
+    }
+
+    pub fn mark_verified(&mut self, chunk_index: u32) {
+        if let Some(slot) = self.verified_chunks.get_mut(chunk_index as usize) {
+            *slot = true;
+        }
+        // Recompute contiguous verified offset from byte 0.
+        let mut contiguous = 0u64;
+        for (idx, done) in self.verified_chunks.iter().enumerate() {
+            if !done {
+                break;
+            }
+            let next = ((idx as u64) + 1) * (self.chunk_size as u64);
+            contiguous = next.min(self.total_size);
+        }
+        self.verified_offset = contiguous;
+    }
+
+    pub fn next_missing_chunk(&self) -> Option<u32> {
+        self.verified_chunks
+            .iter()
+            .position(|done| !done)
+            .map(|idx| idx as u32)
+    }
+
+    pub fn progress_ratio(&self) -> f64 {
+        if self.total_size == 0 {
+            return 1.0;
+        }
+        self.verified_offset as f64 / self.total_size as f64
+    }
+}
+
+/// Multi-origin sharding router distributing layer weight/gradient uploads across distinct
+/// origin `PeerId`s via deterministic BLAKE3 rendezvous hashing (or explicit pin overrides).
+#[derive(Debug, Clone, Default)]
+pub struct ShardRouter {
+    origins: Vec<libp2p::PeerId>,
+    explicit_pins: HashMap<String, libp2p::PeerId>,
+}
+
+impl ShardRouter {
+    pub fn new(mut origins: Vec<libp2p::PeerId>) -> Self {
+        origins.sort();
+        origins.dedup();
+        Self {
+            origins,
+            explicit_pins: HashMap::new(),
+        }
+    }
+
+    /// Pins a specific layer name (or shard key) to a dedicated origin parameter host.
+    pub fn pin_layer(&mut self, layer_name: impl Into<String>, origin: libp2p::PeerId) {
+        self.explicit_pins.insert(layer_name.into(), origin);
+    }
+
+    /// Resolves the destination origin `PeerId` for `layer_name`.
+    /// Uses rendezvous hashing so adding/removing an origin remaps only `1/N` of layers.
+    pub fn select_origin(&self, layer_name: &str) -> Option<libp2p::PeerId> {
+        if let Some(pinned) = self.explicit_pins.get(layer_name) {
+            return Some(*pinned);
+        }
+        self.origins.iter().copied().max_by_key(|peer| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(layer_name.as_bytes());
+            hasher.update(&peer.to_bytes());
+            *hasher.finalize().as_bytes()
+        })
+    }
+
+    /// Returns a mapping of each layer name to its chosen origin `PeerId`.
+    pub fn shard_plan<'a>(
+        &self,
+        layers: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, libp2p::PeerId> {
+        layers
+            .into_iter()
+            .filter_map(|layer| self.select_origin(layer).map(|p| (layer.to_string(), p)))
+            .collect()
+    }
 }
 
 /// Incremental verifier and reassembler enforcing per-chunk and full-tensor BLAKE3 integrity.
@@ -301,6 +414,14 @@ impl TensorAssembler {
                 got: chunk.data.len(),
             });
         }
+        let expected_offset = (chunk.chunk_index as u64) * (self.manifest.chunk_size as u64);
+        if chunk.offset != expected_offset {
+            return Err(TensorError::ChunkLengthMismatch {
+                index: chunk.chunk_index,
+                expected: expected_offset as usize,
+                got: chunk.offset as usize,
+            });
+        }
         let expected_hash = self.manifest.chunk_hashes[chunk.chunk_index as usize];
         let actual_hash = *blake3::hash(&chunk.data).as_bytes();
         if actual_hash != expected_hash || chunk.chunk_hash != expected_hash {
@@ -330,6 +451,17 @@ impl TensorAssembler {
             .enumerate()
             .filter_map(|(idx, slot)| slot.is_none().then_some(idx as u32))
             .collect()
+    }
+
+    /// Returns a checkpoint reflecting the verified chunks accumulated so far.
+    pub fn checkpoint(&self) -> TransferCheckpoint {
+        let mut cp = TransferCheckpoint::new(&self.manifest);
+        for (idx, slot) in self.chunks.iter().enumerate() {
+            if slot.is_some() {
+                cp.mark_verified(idx as u32);
+            }
+        }
+        cp
     }
 
     /// Reassembles all verified chunks and verifies the full-tensor BLAKE3 digest.
@@ -502,6 +634,8 @@ impl TensorStore for FileTensorStore {
             schema_version: TENSOR_SCHEMA_VERSION,
             tensor_id,
             chunk_index,
+            sequence: chunk_index as u64,
+            offset,
             data: buf,
             chunk_hash: hash,
         })
@@ -608,6 +742,10 @@ struct TensorChunkWire {
     data: Vec<u8>,
     #[prost(bytes = "vec", tag = "4")]
     chunk_hash: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    sequence: u64,
+    #[prost(uint64, tag = "6")]
+    offset: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -799,6 +937,8 @@ impl request_response::Codec for TensorCodec {
                 schema_version: wire.schema_version,
                 tensor_id: TensorId(decode_hash32(&c.tensor_id, "tensor_id")?),
                 chunk_index: c.chunk_index,
+                sequence: c.sequence,
+                offset: c.offset,
                 data: c.data,
                 chunk_hash: decode_hash32(&c.chunk_hash, "chunk_hash")?,
             })),
@@ -873,6 +1013,8 @@ impl request_response::Codec for TensorCodec {
                 chunk_index: c.chunk_index,
                 data: c.data,
                 chunk_hash: c.chunk_hash.to_vec(),
+                sequence: c.sequence,
+                offset: c.offset,
             }),
             TensorResponse::NotFound { tensor_id } => {
                 TensorResponseKindWire::NotFound(tensor_id.0.to_vec())
@@ -983,5 +1125,45 @@ mod tests {
         }
         let (_, assembled) = assembler.finalize().unwrap();
         assert_eq!(assembled, payload);
+    }
+
+    #[test]
+    fn transfer_checkpoint_tracks_contiguous_offset_for_resume() {
+        let payload = vec![1u8; 2500];
+        let (manifest, _) = chunk_tensor(&payload, 1, 1, "l0", "fp32", 1000).unwrap();
+        let mut cp = TransferCheckpoint::new(&manifest);
+        assert_eq!(cp.next_missing_chunk(), Some(0));
+        assert_eq!(cp.verified_offset, 0);
+
+        // Mark chunk 2 before 0/1: contiguous offset stays 0.
+        cp.mark_verified(2);
+        assert_eq!(cp.verified_offset, 0);
+        assert_eq!(cp.next_missing_chunk(), Some(0));
+
+        cp.mark_verified(0);
+        assert_eq!(cp.verified_offset, 1000);
+        assert_eq!(cp.next_missing_chunk(), Some(1));
+
+        cp.mark_verified(1);
+        assert_eq!(cp.verified_offset, 2500);
+        assert_eq!(cp.next_missing_chunk(), None);
+        assert!((cp.progress_ratio() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multi_origin_shard_router_distributes_and_respects_pins() {
+        let o1 = libp2p::PeerId::random();
+        let o2 = libp2p::PeerId::random();
+        let o3 = libp2p::PeerId::random();
+        let mut router = ShardRouter::new(vec![o1, o2, o3]);
+
+        let layers: Vec<String> = (0..60).map(|i| format!("model.layers.{i}.proj")).collect();
+        let plan = router.shard_plan(layers.iter().map(String::as_str));
+        assert_eq!(plan.len(), 60);
+        let used: std::collections::HashSet<_> = plan.values().copied().collect();
+        assert!(used.len() >= 2, "expected sharding across multiple origins");
+
+        router.pin_layer("model.layers.0.proj", o2);
+        assert_eq!(router.select_origin("model.layers.0.proj"), Some(o2));
     }
 }

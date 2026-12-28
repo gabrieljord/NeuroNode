@@ -25,11 +25,17 @@ use libp2p::autonat::v1::NatStatus;
 use libp2p::gossipsub::MessageId;
 use libp2p::identity::Keypair;
 use libp2p::{Multiaddr, PeerId};
+pub mod libp2p_peer_marker {
+    pub use libp2p::PeerId;
+}
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub use behaviour::{BehaviourError, NeuroNodeBehaviour, NeuroNodeBehaviourEvent};
-pub use config::{BandwidthConfig, ConfigError, NodeConfig, SecurityConfig};
+pub use config::{
+    BandwidthConfig, ConfigError, DEFAULT_CHUNK_SIZE_BYTES, MAX_CHUNK_SIZE_BYTES,
+    MAX_GOSSIP_CONTROL_BYTES, NodeConfig, SecurityConfig,
+};
 pub use identity::IdentityError;
 pub use ipc::{
     ControlEvent, MockWorkerBridge, NoopAggregator, ReceivedTensor, TensorAggregator,
@@ -41,9 +47,9 @@ pub use protocol::control::{
     TensorAnnounce,
 };
 pub use protocol::tensor::{
-    FileTensorStore, InMemoryTensorStore, TENSOR_PROTOCOL_NAME, TENSOR_SCHEMA_VERSION,
+    FileTensorStore, InMemoryTensorStore, ShardRouter, TENSOR_PROTOCOL_NAME, TENSOR_SCHEMA_VERSION,
     TensorAssembler, TensorChunk, TensorCodec, TensorError, TensorId, TensorManifest,
-    TensorProtocol, TensorRequest, TensorResponse, TensorStore, chunk_tensor,
+    TensorProtocol, TensorRequest, TensorResponse, TensorStore, TransferCheckpoint, chunk_tensor,
 };
 pub use security::{
     BandwidthLimiter, PeerRecord, PeerTier, ReputationError, ReputationManager, ReputationSnapshot,
@@ -183,7 +189,7 @@ impl SwarmHandle {
         rx.await.map_err(|_| SwarmError::ChannelClosed)?
     }
 
-    /// Explicitly bans a peer and disconnects any active connections to it.
+    /// Explicitly bans a peer temporarily and disconnects any active connections to it.
     pub async fn ban_peer(
         &self,
         peer: PeerId,
@@ -198,6 +204,69 @@ impl SwarmHandle {
             reply,
         })
         .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Permanently bans a hostile `PeerId` via libp2p's `allow_block_list`.
+    pub async fn permanent_ban_peer(
+        &self,
+        peer: PeerId,
+        reason: impl Into<String>,
+    ) -> Result<(), SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::PermanentBanPeer {
+            peer,
+            reason: reason.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Returns `true` if `peer` is permanently blocked in `allow_block_list`.
+    pub async fn is_permanently_blocked(&self, peer: PeerId) -> Result<bool, SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::IsPermanentlyBlocked { peer, reply })
+            .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Queries the live GossipSub PeerScore for `peer`.
+    pub async fn gossip_peer_score(&self, peer: PeerId) -> Result<Option<f64>, SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::GetGossipPeerScore { peer, reply })
+            .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Publishes an origin reachability record (including fallback relay addrs) to Kademlia DHT.
+    pub async fn publish_origin_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::PublishOriginRecord { key, value, reply })
+            .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Initiates a Kademlia DHT lookup for an origin reachability record.
+    pub async fn resolve_origin_record(&self, key: Vec<u8>) -> Result<(), SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::ResolveOriginRecord { key, reply })
+            .await?;
+        rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Returns the resumable transfer checkpoint recorded for `tensor_id`, if any.
+    pub async fn transfer_checkpoint(
+        &self,
+        tensor_id: TensorId,
+    ) -> Result<Option<TransferCheckpoint>, SwarmError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(SwarmCommand::GetTransferCheckpoint { tensor_id, reply })
+            .await?;
         rx.await.map_err(|_| SwarmError::ChannelClosed)
     }
 

@@ -6,11 +6,13 @@ use libp2p::identity::Keypair;
 use libp2p::swarm::NetworkBehaviour;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::{
-    PeerId, StreamProtocol, autonat, dcutr, gossipsub, identify, kad, relay, request_response,
+    PeerId, StreamProtocol, allow_block_list, autonat, dcutr, gossipsub, identify, kad, relay,
+    request_response,
 };
 use thiserror::Error;
 
 use crate::config::NodeConfig;
+use crate::protocol::control::ControlTopics;
 use crate::protocol::tensor::{
     DEFAULT_MAX_FRAME_BYTES, TENSOR_PROTOCOL_NAME, TensorCodec, TensorProtocol,
 };
@@ -28,6 +30,8 @@ pub enum BehaviourError {
     GossipsubConfig(String),
     #[error("failed to initialize gossipsub behaviour: {0}")]
     GossipsubInit(String),
+    #[error("failed to configure gossipsub peer scoring: {0}")]
+    GossipsubPeerScore(String),
     #[error("invalid Kademlia protocol name derived from network_id '{0}': {1}")]
     InvalidKadProtocol(String, String),
 }
@@ -35,7 +39,9 @@ pub enum BehaviourError {
 /// Combined `libp2p` behaviour driving all `neuronode-net` protocols.
 #[derive(NetworkBehaviour)]
 pub struct NeuroNodeBehaviour {
-    /// Low-latency control-plane pub/sub mesh with strict message validation.
+    /// Permanent ban list dropping connections and halting routing for confirmed hostile PeerIds.
+    pub blocked_peers: allow_block_list::Behaviour<allow_block_list::BlockedPeers>,
+    /// Low-latency control-plane pub/sub mesh with strict message validation & PeerScores.
     pub gossipsub: gossipsub::Behaviour,
     /// Kademlia DHT for decentralized peer discovery and routing.
     pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
@@ -64,7 +70,7 @@ impl NeuroNodeBehaviour {
     ) -> Result<Self, BehaviourError> {
         let local_peer_id = PeerId::from(keypair.public());
 
-        // GossipSub: strict authenticity + explicit application validation before forwarding.
+        // GossipSub: strict authenticity + explicit application validation + PeerScores.
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(Duration::from_secs(1))
             .validation_mode(gossipsub::ValidationMode::Strict)
@@ -82,11 +88,59 @@ impl NeuroNodeBehaviour {
             .build()
             .map_err(|err| BehaviourError::GossipsubConfig(err.to_string()))?;
 
-        let gossipsub = gossipsub::Behaviour::new(
+        let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
         )
         .map_err(|err| BehaviourError::GossipsubInit(err.to_string()))?;
+
+        // Tune GossipSub PeerScoreParams so invalid messages, failed BLAKE3 checks, or
+        // missed heartbeats automatically quarantine and graylist borderline peers.
+        let topics = ControlTopics::for_network(&config.network_id);
+        let mut score_params = gossipsub::PeerScoreParams {
+            app_specific_weight: 1.0,
+            ip_colocation_factor_weight: if config.security.allow_loopback_subnet_bypass {
+                0.0
+            } else {
+                -5.0
+            },
+            ip_colocation_factor_threshold: config.security.max_peers_per_subnet as f64,
+            ..Default::default()
+        };
+        for topic in topics.all() {
+            score_params.topics.insert(
+                topic.hash(),
+                gossipsub::TopicScoreParams {
+                    topic_weight: 1.0,
+                    time_in_mesh_weight: 0.05,
+                    time_in_mesh_quantum: Duration::from_secs(1),
+                    time_in_mesh_cap: 100.0,
+                    first_message_deliveries_weight: 0.5,
+                    first_message_deliveries_decay: 0.9,
+                    first_message_deliveries_cap: 20.0,
+                    mesh_message_deliveries_weight: -0.5,
+                    mesh_message_deliveries_decay: 0.9,
+                    mesh_message_deliveries_cap: 10.0,
+                    mesh_message_deliveries_threshold: 1.0,
+                    mesh_message_deliveries_window: Duration::from_secs(5),
+                    mesh_message_deliveries_activation: Duration::from_secs(30),
+                    mesh_failure_penalty_weight: -1.0,
+                    mesh_failure_penalty_decay: 0.9,
+                    invalid_message_deliveries_weight: -20.0,
+                    invalid_message_deliveries_decay: 0.9,
+                },
+            );
+        }
+        let score_thresholds = gossipsub::PeerScoreThresholds {
+            gossip_threshold: config.security.gossip_quarantine_threshold,
+            publish_threshold: config.security.gossip_quarantine_threshold * 2.5,
+            graylist_threshold: config.security.gossip_graylist_threshold,
+            accept_px_threshold: 10.0,
+            opportunistic_graft_threshold: 15.0,
+        };
+        gossipsub
+            .with_peer_score(score_params, score_thresholds)
+            .map_err(BehaviourError::GossipsubPeerScore)?;
 
         // Kademlia DHT namespaced by `network_id`.
         let kad_proto_str = format!("/neuronode/{}/kad/1.0.0", config.network_id);
@@ -147,6 +201,7 @@ impl NeuroNodeBehaviour {
         );
 
         Ok(Self {
+            blocked_peers: allow_block_list::Behaviour::default(),
             gossipsub,
             kademlia,
             identify,

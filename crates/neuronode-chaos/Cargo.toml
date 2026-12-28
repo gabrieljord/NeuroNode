@@ -1,0 +1,29 @@
+[package]
+name = "neuronode-chaos"
+version = "0.1.0"
+edition = "2024"
+description = "Automated chaos tests, crash recovery verification, and latency benchmarks"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.95"
+blake3 = "1.8.9"
+libc = "0.2"
+libp2p = { version = "0.57.1", features = ["ed25519"] }
+neuronode-guard = { path = "../neuronode-guard" }
+neuronode-ipc = { path = "../neuronode-ipc" }
+neuronode-net = { path = "../neuronode-net" }
+neuronode-telemetry = { path = "../neuronode-telemetry" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[[bin]]
+name = "crash-worker-helper"
+path = "src/bin/crash_worker_helper.rs"

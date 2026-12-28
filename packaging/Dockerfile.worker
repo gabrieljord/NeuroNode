@@ -1,0 +1,19 @@
+# Multi-arch OCI image for the NeuroNode PyTorch worker (Linux amd64 / arm64).
+# Defaults to CPU-capable slim Python; override BASE_IMAGE with a CUDA runtime image for GPU nodes.
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY python/neuronode_worker/pyproject.toml ./pyproject.toml
+COPY python/neuronode_worker/neuronode_worker ./neuronode_worker
+
+ARG TORCH_EXTRA=cpu
+RUN pip install --no-cache-dir ".[grpc,${TORCH_EXTRA}]"
+
+# Worker communicates with the Rust control-plane daemon over host UDS + /dev/shm.
+# Run with: docker run --ipc=host --gpus=all -v /run/neuronode:/run/neuronode <image>
+ENTRYPOINT ["python3", "-m", "neuronode_worker.worker"]

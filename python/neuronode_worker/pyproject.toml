@@ -1,0 +1,21 @@
+[project]
+name = "neuronode-worker"
+version = "0.1.0"
+description = "Cross-platform PyTorch data-plane worker (CUDA, Apple Silicon MPS, CPU) for NeuroNode"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+grpc = ["grpcio>=1.68", "grpcio-tools>=1.68", "protobuf>=5.28"]
+cuda = ["torch>=2.4"]
+mps = ["torch>=2.4"]
+cpu = ["torch>=2.4"]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["neuronode_worker*"]

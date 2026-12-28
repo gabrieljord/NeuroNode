@@ -1,4 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/neuronode-net"]
-default-members = ["crates/neuronode-net"]
+members = [
+    "crates/neuronode-ipc",
+    "crates/neuronode-net",
+    "crates/neuronode-guard",
+    "crates/neuronode-telemetry",
+    "crates/neuronode-chaos",
+]
+default-members = [
+    "crates/neuronode-ipc",
+    "crates/neuronode-net",
+    "crates/neuronode-guard",
+    "crates/neuronode-telemetry",
+    "crates/neuronode-chaos",
+]

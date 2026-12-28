@@ -16,14 +16,14 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{BehaviourError, NeuroNodeBehaviour, NeuroNodeBehaviourEvent};
-use crate::config::NodeConfig;
+use crate::config::{MAX_GOSSIP_CONTROL_BYTES, NodeConfig};
 use crate::ipc::{ControlEvent, ReceivedTensor, TensorPayload, WorkerBridge};
 use crate::protocol::control::{
     CapabilityAd, ControlEnvelope, ControlPayload, ControlTopics, Heartbeat, now_unix_ms,
 };
 use crate::protocol::tensor::{
     TENSOR_SCHEMA_VERSION, TensorAssembler, TensorId, TensorManifest, TensorRequest,
-    TensorResponse, TensorStore,
+    TensorResponse, TensorStore, TransferCheckpoint,
 };
 use crate::security::{
     BandwidthLimiter, PeerTier, ReputationManager, ReputationSnapshot, SubnetTracker,
@@ -105,6 +105,35 @@ pub enum SwarmCommand {
         reason: String,
         duration: Option<Duration>,
         reply: oneshot::Sender<()>,
+    },
+    /// Permanently bans a hostile PeerId via libp2p's `allow_block_list`.
+    PermanentBanPeer {
+        peer: PeerId,
+        reason: String,
+        reply: oneshot::Sender<()>,
+    },
+    IsPermanentlyBlocked {
+        peer: PeerId,
+        reply: oneshot::Sender<bool>,
+    },
+    GetGossipPeerScore {
+        peer: PeerId,
+        reply: oneshot::Sender<Option<f64>>,
+    },
+    /// Publishes an origin reachability record (including fallback relay multiaddrs) in Kademlia.
+    PublishOriginRecord {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        reply: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    /// Starts a Kademlia lookup for an origin record.
+    ResolveOriginRecord {
+        key: Vec<u8>,
+        reply: oneshot::Sender<()>,
+    },
+    GetTransferCheckpoint {
+        tensor_id: TensorId,
+        reply: oneshot::Sender<Option<TransferCheckpoint>>,
     },
     Shutdown,
 }
@@ -243,6 +272,7 @@ pub struct SwarmRunner {
     listen_addrs: HashSet<Multiaddr>,
     connected_peers: HashSet<PeerId>,
     pending_requests: HashMap<OutboundRequestId, PendingRequest>,
+    transfer_checkpoints: HashMap<TensorId, TransferCheckpoint>,
     inbound_inflight: HashMap<PeerId, usize>,
     nat_status: autonat::v1::NatStatus,
     nonce_counter: u64,
@@ -283,6 +313,7 @@ impl SwarmRunner {
             listen_addrs: HashSet::new(),
             connected_peers: HashSet::new(),
             pending_requests: HashMap::new(),
+            transfer_checkpoints: HashMap::new(),
             inbound_inflight: HashMap::new(),
             nat_status: autonat::v1::NatStatus::Unknown,
             nonce_counter: 0,
@@ -384,7 +415,18 @@ impl SwarmRunner {
         }
     }
 
+    fn sync_gossip_score(&mut self, peer: PeerId) {
+        if let Some(rec) = self.reputation.get(&peer) {
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .gossipsub
+                .set_application_score(&peer, rec.score);
+        }
+    }
+
     async fn notify_tier_change(&mut self, peer: PeerId, old_tier: PeerTier, new_tier: PeerTier) {
+        self.sync_gossip_score(peer);
         if old_tier != new_tier {
             tracing::info!(%peer, ?old_tier, ?new_tier, "peer trust tier changed");
             self.worker
@@ -418,6 +460,17 @@ impl SwarmRunner {
         };
         let env = ControlEnvelope::new(self.local_peer_id, self.next_nonce(), payload);
         let bytes = env.encode_bytes();
+        let max_bytes = self
+            .config
+            .security
+            .max_control_message_bytes
+            .min(MAX_GOSSIP_CONTROL_BYTES);
+        if bytes.len() > max_bytes {
+            return Err(SwarmError::Publish(format!(
+                "control message size {} exceeds GossipSub cap {max_bytes} (bulk tensors are forbidden on GossipSub)",
+                bytes.len()
+            )));
+        }
         self.swarm
             .behaviour_mut()
             .gossipsub
@@ -510,6 +563,58 @@ impl SwarmRunner {
                 self.reputation.ban_peer(peer, reason, duration);
                 self.notify_tier_change(peer, old, PeerTier::Banned).await;
                 let _ = reply.send(());
+            }
+            SwarmCommand::PermanentBanPeer {
+                peer,
+                reason,
+                reply,
+            } => {
+                let old = self.reputation.tier_of(&peer);
+                self.reputation.ban_peer(
+                    peer,
+                    reason.clone(),
+                    Some(Duration::from_secs(365 * 86_400 * 10)),
+                );
+                // Feed confirmed hostile PeerId straight into libp2p's allow_block_list.
+                self.swarm.behaviour_mut().blocked_peers.block_peer(peer);
+                tracing::warn!(%peer, reason, "peer permanently blocked via allow_block_list");
+                self.notify_tier_change(peer, old, PeerTier::Banned).await;
+                let _ = reply.send(());
+            }
+            SwarmCommand::IsPermanentlyBlocked { peer, reply } => {
+                let blocked = self
+                    .swarm
+                    .behaviour()
+                    .blocked_peers
+                    .blocked_peers()
+                    .contains(&peer);
+                let _ = reply.send(blocked);
+            }
+            SwarmCommand::GetGossipPeerScore { peer, reply } => {
+                let score = self.swarm.behaviour().gossipsub.peer_score(&peer);
+                let _ = reply.send(score);
+            }
+            SwarmCommand::PublishOriginRecord { key, value, reply } => {
+                let record = kad::Record::new(key, value);
+                let res = self
+                    .swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .put_record(record, kad::Quorum::One)
+                    .map(|_| ())
+                    .map_err(|err| SwarmError::Bootstrap(err.to_string()));
+                let _ = reply.send(res);
+            }
+            SwarmCommand::ResolveOriginRecord { key, reply } => {
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .get_record(kad::RecordKey::new(&key));
+                let _ = reply.send(());
+            }
+            SwarmCommand::GetTransferCheckpoint { tensor_id, reply } => {
+                let _ = reply.send(self.transfer_checkpoints.get(&tensor_id).cloned());
             }
             SwarmCommand::Shutdown => {}
         }
@@ -1022,6 +1127,7 @@ impl SwarmRunner {
                         match assembler.insert_chunk(chunk) {
                             Ok(true) => match assembler.finalize() {
                                 Ok((manifest, bytes)) => {
+                                    self.transfer_checkpoints.remove(&manifest.tensor_id);
                                     if let Err(err) =
                                         self.store.put_tensor(manifest.clone(), bytes.clone()).await
                                     {
@@ -1056,8 +1162,10 @@ impl SwarmRunner {
                                 }
                             },
                             Ok(false) => {
+                                let cp = assembler.checkpoint();
+                                let tensor_id = cp.tensor_id;
+                                self.transfer_checkpoints.insert(tensor_id, cp);
                                 let next_idx = chunk_index + 1;
-                                let tensor_id = assembler.manifest().tensor_id;
                                 let next_req =
                                     self.swarm.behaviour_mut().tensor_transfer.send_request(
                                         &peer,

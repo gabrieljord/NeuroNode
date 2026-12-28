@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package neuronode.v1;
+
+// Control-plane <-> Compute-plane signaling over Unix Domain Sockets (UDS).
+// Bulk tensor bytes NEVER cross gRPC; they are exchanged via zero-copy shared memory
+// (Linux `/dev/shm` or macOS POSIX `shm_open` with <=31-char name).
+service WorkerService {
+  // Queries worker device capabilities (CUDA, MPS, CPU, VRAM, estimated TFLOPS).
+  rpc GetCapabilities(CapabilitiesRequest) returns (CapabilitiesResponse);
+
+  // Dispatches a local DiLoCo training step referencing a shared-memory parameter shard.
+  rpc ExecuteStep(StepRequest) returns (StepResponse);
+
+  // Notifies the worker that a verified remote tensor shard is ready in shared memory.
+  rpc DeliverTensor(TensorDescriptor) returns (TensorAck);
+
+  // Requests the worker to pause/resume based on host idle guardrails.
+  rpc SetExecutionState(ExecutionStateRequest) returns (ExecutionStateResponse);
+
+  // Streaming heartbeat from worker carrying step loss, GPU busy ratio, and memory health.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+enum DType {
+  DTYPE_UNSPECIFIED = 0;
+  DTYPE_FP32 = 1;
+  DTYPE_FP16 = 2;
+  DTYPE_BF16 = 3;
+  DTYPE_INT8 = 4;
+}
+
+enum ComputeBackend {
+  COMPUTE_BACKEND_UNSPECIFIED = 0;
+  COMPUTE_BACKEND_CPU = 1;
+  COMPUTE_BACKEND_CUDA = 2;
+  COMPUTE_BACKEND_MPS = 3;
+}
+
+enum ShmPlatform {
+  SHM_PLATFORM_UNSPECIFIED = 0;
+  SHM_PLATFORM_LINUX_DEV_SHM = 1;
+  SHM_PLATFORM_MACOS_POSIX_SHM_OPEN = 2;
+}
+
+message ShmHandle {
+  // POSIX shared memory name (must start with '/' and be <= 31 chars on macOS)
+  // or filename under /dev/shm on Linux.
+  string name = 1;
+  // Byte offset inside the mapped region.
+  uint64 offset = 2;
+  // Length of tensor payload in bytes.
+  uint64 byte_len = 3;
+  ShmPlatform platform = 4;
+  // Owning daemon PID used for orphan cleanup after SIGKILL.
+  uint32 owner_pid = 5;
+  // Monotonic lease ID linking this segment to the SQLite WAL `shm_leases` table.
+  uint64 lease_id = 6;
+}
+
+message LayerNormStats {
+  string layer_name = 1;
+  double mean = 2;
+  double variance = 3;
+}
+
+message TensorDescriptor {
+  // 32-byte BLAKE3 digest of the raw tensor bytes.
+  bytes blake3_digest = 1;
+  uint64 epoch = 2;
+  uint64 step = 3;
+  string layer_name = 4;
+  DType dtype = 5;
+  repeated uint64 shape = 6;
+  ShmHandle shm = 7;
+  // Origin PeerId (cryptographic identity, never raw IP/hostname).
+  string origin_peer_id = 8;
+  // Optional layer-norm activation stats for Byzantine auditing.
+  repeated LayerNormStats layer_norm_stats = 9;
+}
+
+message TensorAck {
+  bool accepted = 1;
+  string reason = 2;
+  // Measured UDS + mmap attachment latency in microseconds.
+  uint64 handoff_latency_us = 3;
+}
+
+message CapabilitiesRequest {}
+
+message CapabilitiesResponse {
+  ComputeBackend backend = 1;
+  uint32 vram_mib = 2;
+  float estimated_tflops_fp16 = 3;
+  repeated DType supported_dtypes = 4;
+  string device_name = 5;
+  bool unified_memory = 6;
+}
+
+message StepRequest {
+  string job_id = 1;
+  uint64 epoch = 2;
+  uint64 step = 3;
+  uint32 local_steps = 4;
+  TensorDescriptor input_weights = 5;
+}
+
+message StepResponse {
+  bool ok = 1;
+  double loss = 2;
+  uint64 samples_processed = 3;
+  double step_duration_ms = 4;
+  double gpu_busy_ratio = 5;
+  TensorDescriptor output_gradient = 6;
+  string error_message = 7;
+}
+
+message ExecutionStateRequest {
+  bool paused = 1;
+  string reason = 2;
+}
+
+message ExecutionStateResponse {
+  bool paused = 1;
+}
+
+message HeartbeatRequest {
+  uint64 active_step = 1;
+  double recent_loss = 2;
+  double gpu_busy_ratio = 3;
+  double power_watts = 4;
+  bool paused = 5;
+}
+
+message HeartbeatResponse {
+  bool continue_running = 1;
+  uint64 server_unix_ms = 2;
+}

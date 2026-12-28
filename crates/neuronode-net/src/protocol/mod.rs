@@ -9,7 +9,7 @@ pub use control::{
     TensorAnnounce,
 };
 pub use tensor::{
-    InMemoryTensorStore, TENSOR_PROTOCOL_NAME, TENSOR_SCHEMA_VERSION, TensorAssembler, TensorChunk,
-    TensorCodec, TensorError, TensorId, TensorManifest, TensorProtocol, TensorRequest,
-    TensorResponse, TensorStore, chunk_tensor,
+    InMemoryTensorStore, ShardRouter, TENSOR_PROTOCOL_NAME, TENSOR_SCHEMA_VERSION, TensorAssembler,
+    TensorChunk, TensorCodec, TensorError, TensorId, TensorManifest, TensorProtocol, TensorRequest,
+    TensorResponse, TensorStore, TransferCheckpoint, chunk_tensor,
 };

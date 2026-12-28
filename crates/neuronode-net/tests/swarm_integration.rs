@@ -162,6 +162,7 @@ async fn control_gossip_and_chunked_tensor_transfer_end_to_end() {
             total_size: manifest.total_size,
             chunk_size: manifest.chunk_size,
             chunk_count: manifest.chunk_count,
+            origin_multiaddrs: Vec::new(),
         })
         .await
         .unwrap();
@@ -233,12 +234,13 @@ async fn control_gossip_and_chunked_tensor_transfer_end_to_end() {
     assert!(up_a >= raw_tensor.len() as u64 + raw_tensor_2.len() as u64);
     assert!(down_b >= raw_tensor.len() as u64 + raw_tensor_2.len() as u64);
 
-    // Explicit ban disconnects peer and prevents subsequent fetches.
+    // Permanent ban via allow_block_list drops connections and blocks routing/fetches.
     node_b
         .handle
-        .ban_peer(peer_a, "test ban", Some(Duration::from_secs(60)))
+        .permanent_ban_peer(peer_a, "test permanent ban")
         .await
         .unwrap();
+    assert!(node_b.handle.is_permanently_blocked(peer_a).await.unwrap());
     assert!(
         node_b
             .handle

@@ -10,8 +10,12 @@ use thiserror::Error;
 
 /// Default QUIC UDP listen port.
 pub const DEFAULT_PORT: u16 = 4001;
-/// Default tensor chunk size in bytes (256 KiB).
-pub const DEFAULT_CHUNK_SIZE_BYTES: usize = 256 * 1024;
+/// Default tensor chunk size in bytes (4 MiB — within the 4–16 MiB streaming target).
+pub const DEFAULT_CHUNK_SIZE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum allowed tensor chunk size in bytes (16 MiB).
+pub const MAX_CHUNK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling for GossipSub control-plane payloads (strictly `< 1 MB`).
+pub const MAX_GOSSIP_CONTROL_BYTES: usize = 1_024 * 1_024 - 1;
 /// Default maximum tensor payload size in bytes (256 MiB).
 pub const DEFAULT_MAX_TENSOR_BYTES: u64 = 256 * 1024 * 1024;
 /// Default gossipsub control-plane max transmit size in bytes (256 KiB).
@@ -150,10 +154,11 @@ impl NodeConfig {
                 "max_concurrent_tensor_streams must be > 0".into(),
             ));
         }
-        if self.tensor_chunk_size_bytes == 0 || self.tensor_chunk_size_bytes > 8 * 1024 * 1024 {
-            return Err(ConfigError::Validation(
-                "tensor_chunk_size_bytes must be between 1 byte and 8 MiB".into(),
-            ));
+        if self.tensor_chunk_size_bytes == 0 || self.tensor_chunk_size_bytes > MAX_CHUNK_SIZE_BYTES
+        {
+            return Err(ConfigError::Validation(format!(
+                "tensor_chunk_size_bytes must be between 1 byte and {MAX_CHUNK_SIZE_BYTES} bytes (16 MiB)"
+            )));
         }
         if self.max_tensor_bytes == 0 {
             return Err(ConfigError::Validation(
@@ -276,6 +281,10 @@ pub struct SecurityConfig {
     pub slashing_penalty: f64,
     /// Reward applied to a peer's score on a valid epoch contribution or verified tensor.
     pub valid_contribution_reward: f64,
+    /// GossipSub PeerScore threshold below which gossip propagation is suppressed (quarantine).
+    pub gossip_quarantine_threshold: f64,
+    /// GossipSub PeerScore threshold below which all message processing is suppressed (graylist).
+    pub gossip_graylist_threshold: f64,
 }
 
 impl Default for SecurityConfig {
@@ -299,6 +308,8 @@ impl Default for SecurityConfig {
             invalid_message_penalty: 10.0,
             slashing_penalty: 50.0,
             valid_contribution_reward: 5.0,
+            gossip_quarantine_threshold: -10.0,
+            gossip_graylist_threshold: -50.0,
         }
     }
 }
@@ -325,9 +336,18 @@ impl SecurityConfig {
                 "security.max_total_connections must be > 0".into(),
             ));
         }
-        if self.max_control_message_bytes == 0 {
+        if self.max_control_message_bytes == 0
+            || self.max_control_message_bytes > MAX_GOSSIP_CONTROL_BYTES
+        {
+            return Err(ConfigError::Validation(format!(
+                "security.max_control_message_bytes must be in 1..={MAX_GOSSIP_CONTROL_BYTES} (< 1 MiB)"
+            )));
+        }
+        if !(self.gossip_graylist_threshold <= self.gossip_quarantine_threshold
+            && self.gossip_quarantine_threshold <= 0.0)
+        {
             return Err(ConfigError::Validation(
-                "security.max_control_message_bytes must be > 0".into(),
+                "gossip thresholds must satisfy graylist <= quarantine <= 0".into(),
             ));
         }
         if !(self.ban_score_threshold < self.verified_score_threshold

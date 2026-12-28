@@ -1,0 +1,18 @@
+[package]
+name = "neuronode-telemetry"
+version = "0.1.0"
+edition = "2024"
+description = "Privacy-preserving axum + SSE telemetry dashboard backed by tokio::sync::watch"
+
+[dependencies]
+async-trait = "0.1.95"
+axum = "0.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tower = "0.5.3"
+tracing = "0.1.45"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
