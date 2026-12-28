@@ -10,7 +10,6 @@ async-trait = "0.1.95"
 blake3 = "1.8.9"
 libc = "0.2"
 libp2p = { version = "0.57.1", features = ["ed25519"] }
-neuronode-guard = { path = "../neuronode-guard" }
 neuronode-ipc = { path = "../neuronode-ipc" }
 neuronode-net = { path = "../neuronode-net" }
 neuronode-telemetry = { path = "../neuronode-telemetry" }
@@ -22,6 +21,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
+neuronode-guard = { path = "../neuronode-guard" }
 tempfile = "3.27.0"
 
 [[bin]]

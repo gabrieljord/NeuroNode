@@ -28,6 +28,7 @@ use tokio::sync::Mutex;
 struct AutoBanSlashingHandler {
     handle: Arc<Mutex<Option<SwarmHandle>>>,
     proofs: Arc<Mutex<Vec<SlashingProof>>>,
+    banned: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -35,10 +36,16 @@ impl SlashingHandler for AutoBanSlashingHandler {
     async fn on_slashing_proof(&self, proof: SlashingProof) {
         let offender: PeerId = proof.offender_peer_id.parse().expect("valid PeerId");
         self.proofs.lock().await.push(proof);
-        if let Some(ref handle) = *self.handle.lock().await {
-            let _ = handle
-                .permanent_ban_peer(offender, "Byzantine gradient rejected by cosine audit")
-                .await;
+        if let Some(handle) = self.handle.lock().await.clone() {
+            let banned = self.banned.clone();
+            // Dispatch asynchronously so we never re-enter `SwarmRunner`'s command channel
+            // while `SwarmRunner` is awaiting `on_tensor_received`.
+            tokio::spawn(async move {
+                let _ = handle
+                    .permanent_ban_peer(offender, "Byzantine gradient rejected by cosine audit")
+                    .await;
+                banned.notify_one();
+            });
         }
     }
 }
@@ -115,9 +122,11 @@ async fn byzantine_poisoned_gradient_triggers_rejection_and_permanent_ban() {
 
     let proofs = Arc::new(Mutex::new(Vec::new()));
     let handle_slot = Arc::new(Mutex::new(None));
+    let banned_notify = Arc::new(tokio::sync::Notify::new());
     let slashing = Arc::new(AutoBanSlashingHandler {
         handle: handle_slot.clone(),
         proofs: proofs.clone(),
+        banned: banned_notify.clone(),
     });
     let aggregator = Arc::new(AuditingAggregator::new(
         GradientAuditor::new(AuditConfig::default()),
@@ -159,6 +168,10 @@ async fn byzantine_poisoned_gradient_triggers_rejection_and_permanent_ban() {
         .fetch_tensor(peer_a, manifest.tensor_id)
         .await
         .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), banned_notify.notified())
+        .await
+        .expect("timed out waiting for auto-ban task");
 
     let recorded = proofs.lock().await;
     assert_eq!(recorded.len(), 1);

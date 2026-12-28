@@ -1,0 +1,128 @@
+name: Test & Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-fmt-and-clippy:
+    name: Rust Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lint-ubuntu
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets --locked
+
+  rust-tests:
+    name: Rust Workspace Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+
+      - name: Run unit, integration, and chaos tests
+        run: cargo test --workspace --locked -- --nocapture
+
+  rust-net-windows-test:
+    name: Rust Networking Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-windows
+
+      - name: Run neuronode-net tests
+        run: cargo test --package neuronode-net --locked
+
+  python-tests:
+    name: Python Worker Tests (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run Python worker unit tests
+        env:
+          PYTHONPATH: python/neuronode_worker
+        run: python -m unittest discover -s python/neuronode_worker/tests -v
+
+      - name: Smoke-test benchmark comparison script
+        run: python scripts/benchmark.py --format json >/dev/null
+
+  packaging-checks:
+    name: Packaging Script Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check shell scripts
+        run: |
+          bash -n packaging/build-linux.sh
+          bash -n packaging/build-macos-universal.sh
+          bash -n packaging/build-worker-oci.sh
+
+      - name: Run shellcheck (if installed)
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck packaging/*.sh
+          fi
+
+      - name: Validate Dockerfile syntax
+        run: docker build --check -f packaging/Dockerfile.worker .
